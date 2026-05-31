@@ -125,6 +125,48 @@ def _normalize_image(blob: bytes) -> Optional[SlideImage]:
     )
 
 
+def _infer_title_from_shapes(shapes) -> Optional[str]:
+    """
+    Pick the most likely visual 'title' of a slide when the deck doesn't use
+    the title placeholder. Heuristic: among text shapes in the top half of
+    the slide, prefer the one with the largest font size on its first non-
+    empty paragraph; tie-break by smaller `top` (higher on the slide).
+    """
+    candidates = []  # (font_size_emu, top_emu, text)
+    for shape in shapes:
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            inner = _infer_title_from_shapes(shape.shapes)
+            if inner:
+                candidates.append((0, 0, inner))
+            continue
+        if not shape.has_text_frame:
+            continue
+        try:
+            top = shape.top if shape.top is not None else 0
+        except Exception:
+            top = 0
+        for para in shape.text_frame.paragraphs:
+            txt = (para.text or "").strip()
+            if not txt or len(txt) > 120:
+                continue
+            # Skip section-number decorations like "01", "Section 2", "—"
+            stripped = txt.replace(".", "").replace("-", "").replace("—", "").strip()
+            if stripped.isdigit() and len(stripped) <= 3:
+                continue
+            size = 0
+            for run in para.runs:
+                if run.font and run.font.size:
+                    size = max(size, int(run.font.size))
+            candidates.append((size, top, txt))
+            break  # only first non-empty paragraph per shape
+
+    if not candidates:
+        return None
+    # Sort: larger font first, then smaller top (higher on slide), then shorter
+    candidates.sort(key=lambda c: (-c[0], c[1], len(c[2])))
+    return candidates[0][2]
+
+
 def _walk_shapes(shapes, out_text, out_tables, out_charts, out_images):
     """Recursively walk shapes, including grouped shapes."""
     for shape in shapes:
@@ -194,6 +236,11 @@ def extract_slides(pptx_path: str) -> List[SlideContent]:
         images: List[SlideImage] = []
 
         _walk_shapes(slide.shapes, text_parts, tables, charts, images)
+
+        # Fallback: many decks don't use the title placeholder. Infer the title
+        # from the first prominent text line on the slide.
+        if not title:
+            title = _infer_title_from_shapes(slide.shapes) or ""
 
         # Speaker notes
         notes = ""
